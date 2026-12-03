@@ -1,4 +1,5 @@
 name: Update recipe
+run-name: Update ${{ inputs.name }} to ${{ inputs.version }}${{ inputs.dry-run && ' (dry run)' || '' }}
 
 on:
   workflow_dispatch:
@@ -25,9 +26,18 @@ on:
 permissions:
   contents: read
 
+# Updates of one recipe share a branch on the fork, so they take turns
+concurrency:
+  group: update-${{ inputs.name }}
+  cancel-in-progress: false
+
+# A run succeeds when the update was proposed (or already is), and also when it
+# was declined as something that needs a person, which is reported as a warning
+# on the run's summary. A failed run means that something here is broken.
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.NORN_BOT_TOKEN }}
       YGGDRASIL_FORK: norn-bot/Yggdrasil
@@ -36,9 +46,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Find the Julia version that Yggdrasil builds with
+        # Recipes are evaluated in Yggdrasil's own BinaryBuilder environment,
+        # whose manifest is recorded for one particular Julia version
+        id: yggdrasil
+        run: |
+          manifest=https://raw.githubusercontent.com/JuliaPackaging/Yggdrasil/master/.ci/bb1_project/Manifest.toml
+          version=$(curl -fsSL --retry 3 "$manifest" | sed -n 's/^julia_version = "\(.*\)"$/\1/p' | head -n 1)
+          [ -n "$version" ] || { echo "::error::Could not determine Yggdrasil's Julia version"; exit 1; }
+          echo "julia=$version" >> "$GITHUB_OUTPUT"
+
       - uses: julia-actions/setup-julia@v2
         with:
-          version: "1"
+          version: ${{ steps.yggdrasil.outputs.julia }}
 
       - uses: julia-actions/cache@v2
 

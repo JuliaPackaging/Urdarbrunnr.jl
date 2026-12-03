@@ -1,117 +1,271 @@
 using Urdarbrunnr
+using Urdarbrunnr: RequestedVersion, Declined
 using Test
 
 const FIXTURES = joinpath(@__DIR__, "fixtures")
+# Recipes are evaluated against a stand-in for BinaryBuilder; see test/fakebb
+const FAKEBB = joinpath(@__DIR__, "fakebb")
+fake_metadata(path) = recipe_metadata(path; project=FAKEBB)
+
+# Run `f(path)` on a scratch copy of a recipe, given as a fixture's path or as text
+function with_recipe(f, recipe::AbstractString; dir="Recipe")
+    mktempdir() do root
+        path = joinpath(mkpath(joinpath(root, "R", dir)), "build_tarballs.jl")
+        write(path, isfile(recipe) ? read(recipe, String) : recipe)
+        f(path)
+    end
+end
+const ZSTD = joinpath(FIXTURES, "Z", "Zstd", "build_tarballs.jl")
+const LIBGIT = joinpath(FIXTURES, "L", "LibGit", "build_tarballs.jl")
+const TAIL = "\nbuild_tarballs(ARGS, name, version, sources, \"\", [], [], [])\n"
+
+declined(f) = try f(); nothing catch err; err isa Declined ? err.msg : rethrow() end
 
 @testset "Urdarbrunnr" begin
 
-@testset "parse_recipe: ArchiveSource recipe" begin
-    recipe = parse_recipe(joinpath(FIXTURES, "Z", "Zstd", "build_tarballs.jl"))
-    @test recipe.name == "Zstd"
-    @test recipe.version == v"1.5.6"
-    @test length(recipe.sources) == 1
-    src = only(recipe.sources)
-    @test src.kind == :ArchiveSource
-    @test src.url == "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz"
-    @test src.hash == "8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1"
+@testset "RequestedVersion" begin
+    r = RequestedVersion("1.5.7")
+    @test (r.raw, r.version, r.exact) == ("1.5.7", v"1.5.7", true)
+    @test RequestedVersion(" v9.1.1003 ").raw == "9.1.1003"
+    @test RequestedVersion("2.46").version == v"2.46.0" && RequestedVersion("2.46").exact
+    @test RequestedVersion("259").version == v"259.0.0"
+    # More than a VersionNumber holds
+    r = RequestedVersion("1.2.16.1")
+    @test (r.version, r.exact) == (v"1.2.16", false)
+    @test !RequestedVersion("6.5-20251213").exact
+    @test !RequestedVersion("4.3.2p10").exact
+    @test RequestedVersion(v"1.2.3").raw == "1.2.3"
+    # Not versions at all
+    @test_throws Declined RequestedVersion("b4c199c5906ff53368926c2a5839881f41957e7f")
+    @test_throws Declined RequestedVersion("1a2b3c4d5e6f")
+    @test_throws Declined RequestedVersion("RELEASE.2026-04-14T21-32-45Z")
+    @test_throws Declined RequestedVersion("")
+    @test RequestedVersion("20260414").version == v"20260414.0.0"
 end
 
-@testset "parse_recipe: GitSource + static FileSource" begin
-    recipe = parse_recipe(joinpath(FIXTURES, "L", "LibGit", "build_tarballs.jl"))
-    @test recipe.name == "LibGit"
-    @test recipe.version == v"2.3.4"
-    @test [s.kind for s in recipe.sources] == [:GitSource, :FileSource]
-    @test recipe.sources[1].url == "https://github.com/example/libgit.git"
-    @test recipe.sources[2].url == "https://example.com/static/config-file.txt"
+@testset "version_spec and bump_version" begin
+    spec = Urdarbrunnr.version_spec(read(ZSTD, String))
+    @test (spec.current, spec.literal, spec.strings) == (v"1.5.6", true, Symbol[])
+    text = bump_version(read(ZSTD, String), RequestedVersion("1.5.7"))
+    @test occursin("version = v\"1.5.7\"", text) && !occursin("1.5.6", text)
+    @test count(==('\n'), text) == count(==('\n'), read(ZSTD, String))
+
+    # Refuses no-ops and downgrades
+    @test occursin("already at", declined(() -> bump_version(read(ZSTD, String), RequestedVersion("1.5.6"))))
+    @test occursin("not newer", declined(() -> bump_version(read(ZSTD, String), RequestedVersion("1.5.5"))))
+    # ... and versions the recipe has nowhere to write down in full
+    @test occursin("no upstream version string", declined(() -> bump_version(read(ZSTD, String), RequestedVersion("1.5.7.1"))))
+
+    # The literal keeps upstream's spelling
+    @test occursin("version = v\"2.46\"\n", bump_version("version = v\"2.41\"\n", RequestedVersion("2.46")))
+
+    # A version computed from a version string (as binutils and htslib do)
+    binutils = """
+        name = "arm_binutils"
+        version_string = "2.41"
+        version = VersionNumber(version_string)
+        """
+    spec = Urdarbrunnr.version_spec(binutils)
+    @test (spec.current, spec.literal, spec.strings) == (v"2.41.0", false, [:version_string])
+    @test bump_version(binutils, RequestedVersion("2.46")) == replace(binutils, "2.41" => "2.46")
+
+    # An upstream version string next to the literal (as alsa does) carries what the literal can't
+    alsa = """
+        name = "alsa"
+        upstream_version = "1.2.15.3"
+        version = v"1.2.15"
+        tzcode_version = "2024a"
+        other = "1.2.15"
+        """
+    @test Urdarbrunnr.version_spec(alsa).strings == [:upstream_version]
+    @test bump_version(alsa, RequestedVersion("1.2.16.1")) ==
+        replace(alsa, "\"1.2.15.3\"" => "\"1.2.16.1\"", "v\"1.2.15\"" => "v\"1.2.16\"")
+    # ... but a string that doesn't spell the recipe's version is not one (as in Openresty,
+    # whose 1.29.2.3 is packaged as v1.29.203)
+    @test isempty(Urdarbrunnr.version_spec("upstream_version = \"1.29.2.3\"\nversion = v\"1.29.203\"\n").strings)
+
+    # Out of scope
+    @test occursin("computed versions", declined(() -> Urdarbrunnr.version_spec(
+        "version = VersionNumber(get(ENV, \"FOO_VERSION\", \"1.0.0\"))\n")))
+    @test occursin("no top-level", declined(() -> Urdarbrunnr.version_spec("name = \"Foo\"\n")))
 end
 
-@testset "parse_recipe: rejects what it can't handle" begin
-    @test_throws ErrorException Urdarbrunnr.parse_recipe_text("""
-        name = "Foo"
-        version = VersionNumber(get(ENV, "FOO_VERSION", "1.0.0"))
-        sources = []
+@testset "recipe_metadata" begin
+    meta = fake_metadata(ZSTD)
+    @test (meta.name, meta.version) == ("Zstd", v"1.5.6")
+    src = only(meta.sources)
+    @test (src.kind, src.hash) == ("archive", "8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1")
+    @test src.urls == ["https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz"]
+
+    meta = fake_metadata(LIBGIT)
+    @test [s.kind for s in meta.sources] == ["git", "file"]
+    @test meta.sources[1].urls == ["https://github.com/example/libgit.git"]
+
+    # BinaryBuilder's own serialization, with mirrors and a directory source
+    meta = Urdarbrunnr.parse_metadata("""
+        {"name":"Musl","version":"v1.2.5","sources":[{"type":"archive","url":["https://a/musl.tar.gz","https://b/musl.tar.gz"],"hash":"$("a"^64)","unpack_target":""},{"type":"directory","path":"./bundled"}]}
         """)
-    @test_throws ErrorException Urdarbrunnr.parse_recipe_text("""
-        name = "Foo"
-        version = v"1.0.0"
-        sources = [ArchiveSource("https://example.com/foo.tar.gz", some_hash_variable)]
-        """)
-    @test_throws ErrorException Urdarbrunnr.parse_recipe_text("""
-        version = v"1.0.0"
-        """) # no name
+    @test (meta.name, meta.version) == ("Musl", v"1.2.5")
+    @test only(meta.sources).urls == ["https://a/musl.tar.gz", "https://b/musl.tar.gz"]
+
+    # A recipe that does not evaluate reports why
+    with_recipe("error(\"boom\")") do path
+        @test_throws "boom" fake_metadata(path)
+    end
 end
 
-@testset "render_url" begin
-    recipe = parse_recipe(joinpath(FIXTURES, "Z", "Zstd", "build_tarballs.jl"))
-    src = only(recipe.sources)
-    @test render_url(src.url_expr; version=v"1.5.7", name="Zstd") ==
-        "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
-    # Plain strings pass through untouched
-    @test render_url("https://example.com/x.tar.gz"; version=v"9.9.9") ==
-        "https://example.com/x.tar.gz"
-    # Major/minor style interpolation
-    expr = Meta.parse("\"https://example.com/foo-\$(version.major).\$(version.minor).tar.gz\"")
-    @test render_url(expr; version=v"3.4.5") == "https://example.com/foo-3.4.tar.gz"
-    # References to unknown variables fail loudly
-    bad = Meta.parse("\"https://example.com/\$(mystery)/foo.tar.gz\"")
-    @test_throws ErrorException render_url(bad; version=v"1.0.0")
+@testset "update_recipe!: archive" begin
+    with_recipe(ZSTD) do path
+        original = read(path, String)
+        fetched = []
+        fake_hash = urls -> (push!(fetched, urls); "f"^64)
+        result = update_recipe!(path, RequestedVersion("1.5.7"); metadata=fake_metadata, archive_hash=fake_hash)
+        @test result == (; name="Zstd", old_version=v"1.5.6", new_version=v"1.5.7")
+        text = read(path, String)
+        @test occursin("version = v\"1.5.7\"", text) && !occursin("v\"1.5.6\"", text)
+        @test occursin("\"$("f"^64)\"", text)
+        @test !occursin("8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1", text)
+        @test fetched == [["https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"]]
+        # Everything else is untouched — same number of lines, script intact
+        @test occursin("cd \$WORKSPACE/srcdir/zstd-*/", text)
+        @test count(==('\n'), text) == count(==('\n'), original)
+        @test fake_metadata(path).version == v"1.5.7"
+    end
+
+    # The file is restored when the update is declined or fails
+    with_recipe(ZSTD) do path
+        original = read(path, String)
+        @test_throws Declined update_recipe!(path, RequestedVersion("1.5.6"); metadata=fake_metadata)
+        @test_throws Declined update_recipe!(path, RequestedVersion("1.5.7"); metadata=fake_metadata,
+                                             archive_hash=urls -> throw(Declined("404")))
+        @test_throws "network" update_recipe!(path, RequestedVersion("1.5.7"); metadata=fake_metadata,
+                                              archive_hash=urls -> error("network"))
+        @test read(path, String) == original
+    end
 end
 
-@testset "update_recipe: archive" begin
-    recipe = parse_recipe(joinpath(FIXTURES, "Z", "Zstd", "build_tarballs.jl"))
-    fetched = String[]
-    fake_hash = url -> (push!(fetched, url); "f"^64)
-    text = update_recipe(recipe, v"1.5.7"; archive_hash=fake_hash)
-
-    @test occursin("version = v\"1.5.7\"", text)
-    @test !occursin("v\"1.5.6\"", text)
-    @test occursin("\"$("f"^64)\"", text)
-    @test !occursin(recipe.sources[1].hash, text)
-    @test fetched == ["https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"]
-    # Everything else is untouched — same number of lines, script intact
-    @test occursin("cd \$WORKSPACE/srcdir/zstd-*/", text)
-    @test count(==('\n'), text) == count(==('\n'), recipe.text)
-
-    # The updated text reparses to the new version
-    updated = Urdarbrunnr.parse_recipe_text(text)
-    @test updated.version == v"1.5.7"
-
-    # Refuses downgrades and no-ops
-    @test_throws ErrorException update_recipe(recipe, v"1.5.6"; archive_hash=fake_hash)
-    @test_throws ErrorException update_recipe(recipe, v"1.5.5"; archive_hash=fake_hash)
+@testset "update_recipe!: git + static file source" begin
+    with_recipe(LIBGIT) do path
+        resolved = []
+        fake_commit = (url, commit, cur, new) -> (push!(resolved, (url, commit, cur, new.raw)); "e"^40)
+        fake_hash = urls -> error("static FileSource URL should not be re-fetched")
+        update_recipe!(path, RequestedVersion("2.4.0"); metadata=fake_metadata, archive_hash=fake_hash, git_commit=fake_commit)
+        text = read(path, String)
+        @test occursin("version = v\"2.4.0\"", text)
+        @test occursin("\"$("e"^40)\"", text)
+        @test !occursin("0123456789abcdef0123456789abcdef01234567", text)
+        # Static FileSource hash untouched
+        @test occursin("aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999", text)
+        @test resolved == [("https://github.com/example/libgit.git",
+                            "0123456789abcdef0123456789abcdef01234567", v"2.3.4", "2.4.0")]
+    end
 end
 
-@testset "update_recipe: git + static file source" begin
-    recipe = parse_recipe(joinpath(FIXTURES, "L", "LibGit", "build_tarballs.jl"))
-    resolved = []
-    fake_commit = (url, commit, cur, new) -> (push!(resolved, (url, commit, cur, new)); "e"^40)
-    fake_hash = url -> error("static FileSource URL should not be re-fetched")
-    text = update_recipe(recipe, v"2.4.0"; archive_hash=fake_hash, git_commit=fake_commit)
+@testset "update_recipe!: sources however the recipe computes them" begin
+    hash_of = urls -> bytes2hex(Urdarbrunnr.sha256(first(urls)))
 
-    @test occursin("version = v\"2.4.0\"", text)
-    @test occursin("\"$("e"^40)\"", text)
-    @test !occursin("0123456789abcdef0123456789abcdef01234567", text)
-    # Static FileSource hash untouched
-    @test occursin("aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999", text)
-    @test resolved == [("https://github.com/example/libgit.git",
-                        "0123456789abcdef0123456789abcdef01234567", v"2.3.4", v"2.4.0")]
+    # URLs built from other variables, the same download unpacked twice, and an unrelated source (as NodeJS and LibPQ do)
+    nodejs = """
+        using BinaryBuilder
+        name = "NodeJS_20"
+        version = v"20.12.2"
+        tzcode_version = "2024a"
+        url_prefix = "https://nodejs.org/dist/v\$version/node-v\$version"
+        sources = [
+            ArchiveSource("\$(url_prefix)-linux-x64.tar.gz", "$("1"^64)"; unpack_target = "x86_64-linux-gnu"),
+            ArchiveSource("\$(url_prefix)-linux-arm64.tar.gz", "$("2"^64)"; unpack_target = "aarch64-linux-gnu"),
+            ArchiveSource("\$(url_prefix)-linux-x64.tar.gz", "$("1"^64)"; unpack_target = "x86_64-linux-musl"),
+            ArchiveSource("https://data.iana.org/time-zones/releases/tzcode\$(tzcode_version).tar.gz", "$("3"^64)"),
+            DirectorySource("./bundled"),
+        ]
+        """ * TAIL
+    with_recipe(nodejs) do path
+        fetched = String[]
+        update_recipe!(path, RequestedVersion("20.18.2"); metadata=fake_metadata,
+                       archive_hash=urls -> (append!(fetched, urls); hash_of(urls)))
+        # Each download is only fetched once
+        @test fetched == ["https://nodejs.org/dist/v20.18.2/node-v20.18.2-linux-x64.tar.gz",
+                          "https://nodejs.org/dist/v20.18.2/node-v20.18.2-linux-arm64.tar.gz"]
+        text = read(path, String)
+        @test count(hash_of(fetched[1:1]), text) == 2 && !occursin("1"^64, text) && !occursin("2"^64, text)
+        @test occursin("3"^64, text)
+    end
+
+    # Mirrors and a version string (as Musl and binutils do)
+    mirrored = """
+        using BinaryBuilder
+        name = "arm_binutils"
+        version_string = "2.41"
+        version = VersionNumber(version_string)
+        mirrors(path) = ["https://ftp.gnu.org/gnu/\$path", "https://mirror.example/gnu/\$path"]
+        sources = [ArchiveSource(mirrors("binutils/binutils-\$(version_string).tar.xz"), "$("1"^64)")]
+        """ * TAIL
+    with_recipe(mirrored) do path
+        update_recipe!(path, RequestedVersion("2.46"); metadata=fake_metadata, archive_hash=urls -> begin
+            @test urls == ["https://ftp.gnu.org/gnu/binutils/binutils-2.46.tar.xz", "https://mirror.example/gnu/binutils/binutils-2.46.tar.xz"]
+            "f"^64
+        end)
+        @test occursin("version_string = \"2.46\"", read(path, String)) && occursin("f"^64, read(path, String))
+    end
+
+    # A four-component upstream version (as alsa has)
+    alsa = """
+        using BinaryBuilder
+        name = "alsa"
+        upstream_version = "1.2.15.3"
+        version = v"1.2.15"
+        sources = [ArchiveSource("https://www.alsa-project.org/files/pub/lib/alsa-lib-\$(upstream_version).tar.bz2", "$("1"^64)")]
+        """ * TAIL
+    with_recipe(alsa) do path
+        result = update_recipe!(path, RequestedVersion("1.2.16.1"); metadata=fake_metadata, archive_hash=urls -> begin
+            @test urls == ["https://www.alsa-project.org/files/pub/lib/alsa-lib-1.2.16.1.tar.bz2"]
+            "f"^64
+        end)
+        @test result.new_version == v"1.2.16"
+        @test occursin("upstream_version = \"1.2.16.1\"\nversion = v\"1.2.16\"", read(path, String))
+    end
 end
 
-@testset "update_recipe: errors when no source changes" begin
-    # The version is baked into the URL as a literal (as in Yggdrasil's
-    # LibRaw), so bumping `version` re-renders the same URL and touches no
-    # source. That is a spurious update and must error rather than propose
-    # a version-only PR (`--meta-json` would not catch it).
-    recipe = Urdarbrunnr.parse_recipe_text("""
+@testset "update_recipe!: declines what it can't derive" begin
+    no_fetch = urls -> error("archive_hash should not be reached")
+    update(text, version) = with_recipe(text) do path
+        msg = declined(() -> update_recipe!(path, RequestedVersion(version); metadata=fake_metadata, archive_hash=no_fetch))
+        @test read(path, String) == text
+        msg
+    end
+    # The version is baked into the URL as a literal (as in Yggdrasil's LibRaw), so bumping
+    # `version` re-renders the same URL and touches no source. That is a spurious update and
+    # must not become a version-only PR.
+    @test occursin("changed no source", update("""
+        using BinaryBuilder
         name = "LibRaw"
         version = v"0.20.2"
-        sources = [
-            ArchiveSource("https://www.libraw.org/data/LibRaw-0.20.2.tar.gz",
-                          "dc1b486c2003435733043e4e05273477326e51c3ea554c6864a4eafaff1004a6"),
-        ]
-        """)
-    fake_hash = url -> error("archive_hash should not be reached for a literal URL")
-    @test_throws "changed no source" update_recipe(recipe, v"0.22.1"; archive_hash=fake_hash)
+        sources = [ArchiveSource("https://www.libraw.org/data/LibRaw-0.20.2.tar.gz", "$("1"^64)")]
+        """ * TAIL, "0.22.1"))
+    # The hash lives somewhere other than the recipe's text
+    @test occursin("not a literal", update("""
+        using BinaryBuilder
+        name = "Foo"
+        version = v"1.0.0"
+        hashes = Dict(:x => "$("1"^32)" * "$("1"^32)")
+        sources = [ArchiveSource("https://example.com/foo-\$version.tar.gz", hashes[:x])]
+        """ * TAIL, "1.0.1"))
+    # The version that gets built is not the one the recipe's text sets
+    @test occursin("set by something else", update("""
+        using BinaryBuilder
+        name = "Foo"
+        version = v"1.0.0"
+        sources = [ArchiveSource("https://example.com/foo-\$version.tar.gz", "$("1"^64)")]
+        build_tarballs(ARGS, name, v"1.0.0", sources, "", [], [], [])
+        """, "1.0.1"))
+end
+
+@testset "archive_sha256" begin
+    mktempdir() do dir
+        write(joinpath(dir, "foo.tar.gz"), "contents")
+        expected = bytes2hex(Urdarbrunnr.sha256("contents"))
+        @test archive_sha256("file://$dir/foo.tar.gz") == expected
+    end
 end
 
 @testset "parse_ls_remote" begin
@@ -129,65 +283,122 @@ end
 end
 
 @testset "derive_tag_commit" begin
-    derive = Urdarbrunnr.derive_tag_commit
+    derive(tags, commit, cur, new) = Urdarbrunnr.derive_tag_commit(tags, commit, cur, RequestedVersion(new))
     mktags(pairs...) = [(tag=String(t), commit=String(c)) for (t, c) in pairs]
 
     # Plain v-prefix scheme
     tags = mktags("v1.5.6" => "a"^40, "v1.5.7" => "b"^40)
-    @test derive(tags, "a"^40, v"1.5.6", v"1.5.7") == "b"^40
+    @test derive(tags, "a"^40, v"1.5.6", "1.5.7") == "b"^40
 
     # Bare version tags
     tags = mktags("1.5.6" => "a"^40, "1.5.7" => "b"^40)
-    @test derive(tags, "a"^40, v"1.5.6", v"1.5.7") == "b"^40
+    @test derive(tags, "a"^40, v"1.5.6", "1.5.7") == "b"^40
 
     # Arbitrary prefix is preserved verbatim
     tags = mktags("release-1.2.3" => "a"^40, "release-1.2.4" => "b"^40,
                   "v1.2.4" => "c"^40)  # decoy in a different scheme
-    @test derive(tags, "a"^40, v"1.2.3", v"1.2.4") == "b"^40
+    @test derive(tags, "a"^40, v"1.2.3", "1.2.4") == "b"^40
+    # ... as are other numbers around the version
+    tags = mktags("lib2-1.2.3-1" => "a"^40, "lib2-1.2.4-1" => "b"^40, "lib3-1.2.3-1" => "c"^40)
+    @test derive(tags, "a"^40, v"1.2.3", "1.2.4") == "b"^40
 
     # Underscore separators
     tags = mktags("FOO_1_2_3" => "a"^40, "FOO_1_2_4" => "b"^40)
-    @test derive(tags, "a"^40, v"1.2.3", v"1.2.4") == "b"^40
+    @test derive(tags, "a"^40, v"1.2.3", "1.2.4") == "b"^40
 
     # Two-component tags for patch-zero versions, in both directions
     tags = mktags("v2.1" => "a"^40, "v2.2" => "b"^40, "v2.2.1" => "c"^40)
-    @test derive(tags, "a"^40, v"2.1.0", v"2.2.0") == "b"^40
-    @test derive(tags, "a"^40, v"2.1.0", v"2.2.1") == "c"^40
+    @test derive(tags, "a"^40, v"2.1.0", "2.2.0") == "b"^40
+    @test derive(tags, "a"^40, v"2.1.0", "2.2") == "b"^40
+    @test derive(tags, "a"^40, v"2.1.0", "2.2.1") == "c"^40
+    # ... and single-component ones
+    tags = mktags("v259" => "a"^40, "v259.5" => "b"^40, "v260" => "c"^40)
+    @test derive(tags, "a"^40, v"259.0.0", "259.5") == "b"^40
+    @test derive(tags, "a"^40, v"259.0.0", "260") == "c"^40
+
+    # Four-component upstream versions
+    tags = mktags("v1.2.15.3" => "a"^40, "v1.2.16.1" => "b"^40)
+    @test derive(tags, "a"^40, v"1.2.15", "1.2.16.1") == "b"^40
+
+    # A recipe whose patch number has run ahead of upstream's (as Mongoose's and Thrift's had)
+    tags = mktags("7.23" => "a"^40, "7.24" => "b"^40)
+    @test derive(tags, "a"^40, v"7.23.1", "7.24") == "b"^40
+    tags = mktags("v0.21.0" => "a"^40, "v0.24.0" => "b"^40, "v0.24.1" => "c"^40)
+    @test derive(tags, "a"^40, v"0.21.1", "0.24.0") == "b"^40
+    # ... which never borrows the tag's own patch number
+    tags = mktags("v1.2.5" => "a"^40, "v1.3.5" => "b"^40)
+    @test occursin("tried: v1.3.0", declined(() -> derive(tags, "a"^40, v"1.2.7", "1.3.0")))
 
     # Current commit isn't tagged at all
     tags = mktags("v1.0.0" => "a"^40)
-    @test_throws "cannot infer the tag naming scheme" derive(tags, "f"^40, v"1.0.0", v"1.1.0")
+    @test occursin("cannot infer the tag naming scheme", declined(() -> derive(tags, "f"^40, v"1.0.0", "1.1.0")))
 
     # Current tag doesn't contain the current version
-    tags = mktags("some-random-tag" => "a"^40)
-    @test_throws "do not contain the current version" derive(tags, "a"^40, v"1.0.0", v"1.1.0")
+    tags = mktags("some-random-tag" => "a"^40, "v3.0.0" => "a"^40)
+    @test occursin("do not contain the current version", declined(() -> derive(tags, "a"^40, v"1.0.0", "1.1.0")))
 
     # The new version simply isn't tagged yet
     tags = mktags("v1.0.0" => "a"^40)
-    err = try derive(tags, "a"^40, v"1.0.0", v"1.1.0"); nothing catch e e end
-    @test err isa ErrorException
-    @test occursin("tried: v1.1.0", err.msg)
+    @test endswith(declined(() -> derive(tags, "a"^40, v"1.0.0", "1.1.0")), "tried: v1.1.0 (derived from v1.0.0)")
 end
 
-@testset "validate_recipe" begin
-    # validate_recipe just runs `julia <script> --meta-json`, so stub scripts
-    # cover the plumbing without BinaryBuilder's load time
-    mktempdir() do dir
-        ok = joinpath(dir, "build_tarballs.jl")
-        json = "{\"name\":\"Foo\",\"version\":\"1.2.3\"}"
-        write(ok, "println($(repr(json)))")
-        @test validate_recipe(ok, v"1.2.3") === nothing
-        @test_throws "does not mention" validate_recipe(ok, v"1.2.4")
+@testset "find_recipe" begin
+    @test find_recipe(FIXTURES, "Zstd") == ZSTD
+    @test find_recipe(FIXTURES, "zstd") == ZSTD
+    @test find_recipe(FIXTURES, "Zstd_jll", RequestedVersion("1.5.7")) == ZSTD
+    @test_throws Declined find_recipe(FIXTURES, "NoSuchProject")
 
-        bad = joinpath(dir, "bad.jl")
-        write(bad, """error("boom")""")
-        err = try validate_recipe(bad, v"1.2.3"); nothing catch e e end
-        @test err isa ErrorException
-        @test occursin("boom", err.msg)
+    mktempdir() do root
+        recipe(parts...) = (touch(joinpath(mkpath(joinpath(root, parts...)), "build_tarballs.jl")); joinpath(root, parts..., "build_tarballs.jl"))
+        node20 = recipe("N", "NodeJS", "NodeJS_20")
+        recipe("N", "NodeJS", "NodeJS_22")
+        mkpath(joinpath(root, "O", "OpenSSL"))
+        touch(joinpath(root, "O", "OpenSSL", "common.jl"))
+        ssl30, ssl35, ssl3 = recipe("O", "OpenSSL", "OpenSSL@3.0"), recipe("O", "OpenSSL", "OpenSSL@3.5"), recipe("O", "OpenSSL", "OpenSSL@3")
+        recipe("D", "Dup"); recipe("E", "Group", "Dup")
+        mkpath(joinpath(root, ".git", "Zstd"))
+
+        # Recipes grouped with their relatives
+        @test find_recipe(root, "NodeJS_20_jll", RequestedVersion("20.18.2")) == node20
+        @test occursin("no recipe named nodejs", declined(() -> find_recipe(root, "NodeJS")))
+        # One recipe per release series
+        @test find_recipe(root, "OpenSSL", RequestedVersion("3.5.7")) == ssl35
+        @test find_recipe(root, "OpenSSL_jll", RequestedVersion("3.0.20")) == ssl30
+        @test find_recipe(root, "OpenSSL", RequestedVersion("3.50.1")) == ssl3
+        @test occursin("none of which 4.1.1 belongs to", declined(() -> find_recipe(root, "OpenSSL", RequestedVersion("4.1.1"))))
+        @test occursin("a version is needed", declined(() -> find_recipe(root, "OpenSSL")))
+        @test occursin("multiple recipes", declined(() -> find_recipe(root, "Dup")))
     end
+end
 
-    # And the real thing: run the Zstd fixture through BinaryBuilder itself
-    @test validate_recipe(joinpath(FIXTURES, "Z", "Zstd", "build_tarballs.jl"), v"1.5.6") === nothing
+@testset "check_same_series" begin
+    check(dir, current, requested) = declined(() ->
+        Urdarbrunnr.check_same_series(joinpath("X", dir, "build_tarballs.jl"), current, RequestedVersion(requested)))
+    # A recipe named for its major version stays on it
+    @test occursin("different major version", check("Qt5Base", v"5.15.3", "6.12.1"))
+    @test occursin("different major version", check("NodeJS_20", v"20.12.2", "22.23.4"))
+    @test occursin("different major version", check("Soup3", v"3.6.0", "4.0.0"))
+    @test check("NodeJS_20", v"20.12.2", "20.18.2") === nothing
+    @test check("Qt65Compat", v"6.10.2", "6.11.2") === nothing
+    # Any other recipe may cross major versions
+    @test check("Wasmtime", v"49.0.1", "50.0.2") === nothing
+    @test check("bzip2", v"1.0.8", "2.0.0") === nothing
+    @test check("OpenSSL@3.5", v"3.5.6", "3.5.7") === nothing
+end
+
+@testset "branch_name and proposes" begin
+    @test Urdarbrunnr.branch_name(joinpath("Z", "Zstd", "build_tarballs.jl")) == "urdarbrunnr/zstd"
+    @test Urdarbrunnr.branch_name(joinpath("O", "OpenSSL", "OpenSSL@3.5", "build_tarballs.jl")) == "urdarbrunnr/openssl-3.5"
+    @test Urdarbrunnr.branch_name(joinpath("N", "NodeJS", "NodeJS_20", "build_tarballs.jl")) == "urdarbrunnr/nodejs_20"
+
+    proposes(title, v) = Urdarbrunnr.proposes(title, RequestedVersion(v))
+    @test proposes("[Zstd] Update to v1.5.7", "1.5.7")
+    @test proposes("[Zstd] Update to 1.5.7", "v1.5.7")
+    @test !proposes("[Zstd] Update to v1.5.6", "1.5.7")
+    @test !proposes("[Zstd] Update to v1.5.70", "1.5.7")
+    @test !proposes("[Zstd] Update to v1.5.7.1", "1.5.7")
+    @test !proposes("[Zstd] Update to v11.5.7", "1.5.7")
+    @test proposes("[alsa] Update to v1.2.16.1.", "1.2.16.1")
 end
 
 @testset "is_security_advisories_pr" begin
@@ -227,11 +438,31 @@ end
     end
 end
 
-@testset "find_recipe" begin
-    @test find_recipe(FIXTURES, "Zstd") == joinpath(FIXTURES, "Z", "Zstd", "build_tarballs.jl")
-    @test find_recipe(FIXTURES, "zstd") == joinpath(FIXTURES, "Z", "Zstd", "build_tarballs.jl")
-    @test find_recipe(FIXTURES, "Zstd_jll") == joinpath(FIXTURES, "Z", "Zstd", "build_tarballs.jl")
-    @test_throws ErrorException find_recipe(FIXTURES, "NoSuchProject")
+@testset "fork_base" begin
+    # A fork that has fallen behind upstream, as local repositories
+    mktempdir() do dir
+        upstream, fork, clone = joinpath(dir, "upstream"), joinpath(dir, "fork"), joinpath(dir, "clone")
+        git(repo, args...) = run(pipeline(`git -C $repo -c user.name=t -c user.email=t@example.com $(collect(args))`; stdout=devnull, stderr=devnull))
+        commit(repo, file, content) = (mkpath(dirname(joinpath(repo, file))); write(joinpath(repo, file), content);
+                                       git(repo, "add", "-A"); git(repo, "commit", "-m", file); readchomp(`git -C $repo rev-parse HEAD`))
+        mkpath(upstream); git(upstream, "init", "-b", "master")
+        commit(upstream, "Z/Zstd/build_tarballs.jl", "1")
+        shared = commit(upstream, "L/LibGit/build_tarballs.jl", "1")
+        run(pipeline(`git clone --bare $upstream $fork`; stdout=devnull, stderr=devnull))
+        run(pipeline(`git clone $upstream $clone`; stdout=devnull, stderr=devnull))
+        base(recipe) = Urdarbrunnr.fork_base(clone, joinpath(clone, recipe), "file://$fork")
+
+        # An up-to-date fork has nothing else to offer
+        @test base("Z/Zstd/build_tarballs.jl") === nothing
+        commit(upstream, ".github/workflows/ci.yml", "2")
+        commit(upstream, "L/LibGit/build_tarballs.jl", "2")
+        git(clone, "fetch", "origin", "master")
+        # The recipe is as the fork knows it: the fork's newest commit will do
+        @test base("Z/Zstd/build_tarballs.jl") == shared
+        # The recipe has changed since: only upstream's master will do
+        @test base("L/LibGit/build_tarballs.jl") === nothing
+        @test Urdarbrunnr.fork_base(clone, joinpath(clone, "Z/Zstd/build_tarballs.jl"), "file://$dir/nonexistent") === nothing
+    end
 end
 
 end
