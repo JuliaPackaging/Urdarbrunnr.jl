@@ -1,186 +1,255 @@
 """
     SourceRef
 
-One source entry from a recipe's `sources` vector.
+One source of a recipe, as the recipe itself reports it through
+`--meta-json`.
 
-- `kind`: `:ArchiveSource`, `:FileSource`, or `:GitSource`
-- `url_expr`: the raw parsed expression for the URL argument (a `String`
-  literal or an interpolation `Expr` referencing `version`/`name`)
-- `url`: the URL rendered with the recipe's *current* version
-- `hash`: the second positional argument — a SHA256 hex digest for
-  archive/file sources, a 40-char commit SHA for git sources
+- `kind`: `"archive"`, `"file"`, or `"git"`
+- `urls`: where it is downloaded from — more than one when the recipe lists
+  mirrors
+- `hash`: a SHA256 hex digest for archive/file sources, a commit SHA for git
+  sources
 """
 struct SourceRef
-    kind::Symbol
-    url_expr::Any
-    url::String
+    kind::String
+    urls::Vector{String}
     hash::String
 end
 
 """
-    Recipe
+    RecipeMetadata
 
-A parsed `build_tarballs.jl`, retaining the original text so that updates
-can be applied as minimal textual edits that preserve formatting.
+What a `build_tarballs.jl` evaluates to: its `name`, `version`, and
+[`SourceRef`](@ref)s. Directory sources have no version-dependent content
+and are left out.
 """
-struct Recipe
-    path::String
-    text::String
+struct RecipeMetadata
     name::String
     version::VersionNumber
     sources::Vector{SourceRef}
 end
 
-# The source constructors we know how to update. DirectorySource has no
-# version-dependent content, so it is deliberately ignored.
-const SOURCE_KINDS = (:ArchiveSource, :FileSource, :GitSource)
-
 """
-    parse_recipe(path::AbstractString) -> Recipe
+    recipe_metadata(recipe_path; project=Base.active_project()) -> RecipeMetadata
 
-Parse a `build_tarballs.jl` file. Throws if the recipe doesn't have the
-simple shape we support (literal `name = "..."`, literal `version = v"..."`,
-sources with literal hashes). See [`parse_recipe_text`](@ref) to parse
-recipe source held in a string.
+Evaluate the recipe by running it with BinaryBuilder's `--meta-json` flag in
+the `project` environment, which runs the entire script and emits the build
+metadata without building anything. This is both how the sources of a
+recipe are discovered, however its URLs happen to be computed, and how an
+updated recipe is validated. Declines (with the script's output) if the
+recipe fails to run.
 """
-parse_recipe(path::AbstractString) = parse_recipe_text(read(path, String); path=String(path))
+function recipe_metadata(recipe_path::AbstractString; project::AbstractString=Base.active_project())
+    mktempdir() do dir
+        json = joinpath(dir, "meta.json")
+        cmd = Cmd(`$(Base.julia_cmd()) --project=$project --startup-file=no
+                   $(basename(recipe_path)) --meta-json=$json`; dir=dirname(abspath(recipe_path)))
+        # Nothing but `project` (and the standard library) should be loadable
+        cmd = addenv(cmd, "JULIA_LOAD_PATH" => nothing, "JULIA_PROJECT" => nothing)
+        out = IOBuffer()
+        ok = success(pipeline(cmd; stdout=out, stderr=out))
+        # The environment is known to work (see `recipe_project`), so this is the recipe's doing
+        ok && isfile(json) ||
+            decline("$recipe_path does not evaluate; `--meta-json` failed with:\n$(String(take!(out)))")
+        return parse_metadata(read(json, String))
+    end
+end
 
-function parse_recipe_text(text::String; path::String="build_tarballs.jl")
-    ast = Meta.parseall(text; filename=path)
-
-    name = nothing
-    version = nothing
+"Parse BinaryBuilder's `--meta-json` output (the last line, if a recipe emits several builds)."
+function parse_metadata(json::AbstractString)
+    lines = filter(!isempty, strip.(split(json, '\n')))
+    isempty(lines) && error("`--meta-json` produced no output")
+    meta = JSON.parse(String(last(lines)))
     sources = SourceRef[]
-
-    walk(ast) do ex
-        Meta.isexpr(ex, :(=), 2) || Meta.isexpr(ex, :call) || return
-        if Meta.isexpr(ex, :(=))
-            lhs, rhs = ex.args
-            if lhs === :name && rhs isa String && name === nothing
-                name = rhs
-            elseif lhs === :version && version === nothing
-                version = parse_version_literal(rhs, path)
-            end
-        elseif Meta.isexpr(ex, :call) && ex.args[1] in SOURCE_KINDS
-            push!(sources, parse_source(ex, path))
-        end
-        return
+    for src in meta["sources"]
+        kind = src["type"]
+        kind == "directory" && continue
+        url = src["url"]
+        urls = url isa AbstractString ? [String(url)] : collect(String, url)
+        push!(sources, SourceRef(kind, urls, src["hash"]))
     end
-
-    name === nothing && unsupported(path, "no literal `name = \"...\"` assignment found")
-    version === nothing && unsupported(path, "no `version = v\"...\"` assignment found")
-
-    # Render current URLs now that we know name and version.
-    rendered = [SourceRef(s.kind, s.url_expr, render_url(s.url_expr; version, name), s.hash)
-                for s in sources]
-    return Recipe(path, text, name, version, rendered)
+    return RecipeMetadata(meta["name"], VersionNumber(chopprefix(meta["version"], "v")), sources)
 end
 
-"Depth-first traversal calling `f` on every expression node."
-function walk(f, ex)
-    f(ex)
-    if ex isa Expr
-        for arg in ex.args
-            walk(f, arg)
-        end
-    end
-    return
+"""
+    VersionSpec
+
+How a recipe's text defines its version, so that it can be rewritten with
+minimal textual edits that preserve formatting.
+
+- `current`: the recipe's current version
+- `literal`: whether `version` itself is a `v"..."` literal, as opposed to
+  being computed as `VersionNumber(some_string)`
+- `strings`: the names of the version *strings* to rewrite: the one
+  `version` is computed from, and any string variable named like a version
+  whose value agrees with `version` (such as `upstream_version = "1.2.15.3"`
+  next to `version = v"1.2.15"`)
+"""
+struct VersionSpec
+    current::VersionNumber
+    literal::Bool
+    strings::Vector{Symbol}
 end
 
-function parse_version_literal(rhs, path)
+"""
+    version_spec(text; path="build_tarballs.jl") -> VersionSpec
+
+Find how the recipe `text` defines its version from its top-level
+assignments. Declines recipes that define it in any way other than a
+`v"..."` literal or `VersionNumber(str)` of a string literal `str`.
+"""
+function version_spec(text::AbstractString; path::AbstractString="build_tarballs.jl")
+    ast = Meta.parseall(text; filename=path)
+    assignments = [(ex.args[1], ex.args[2]) for ex in ast.args
+                   if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol]
+    string_literals = Dict{Symbol,String}()
+    for (lhs, rhs) in assignments
+        rhs isa String && !haskey(string_literals, lhs) && (string_literals[lhs] = rhs)
+    end
+    i = findfirst(((lhs, _),) -> lhs === :version, assignments)
+    i === nothing && unsupported(path, "no top-level `version = ...` assignment found")
+    rhs = assignments[i][2]
+
+    strings = Symbol[]
     if Meta.isexpr(rhs, :macrocall) && rhs.args[1] === Symbol("@v_str")
-        return VersionNumber(rhs.args[end]::String)
+        current = VersionNumber(rhs.args[end]::String)
+        literal = true
+    elseif Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :VersionNumber &&
+           haskey(string_literals, rhs.args[2])
+        var = rhs.args[2]::Symbol
+        current = tryparse(VersionNumber, string_literals[var])
+        current === nothing &&
+            unsupported(path, "`$var = $(repr(string_literals[var]))` is not a valid version number")
+        literal = false
+        push!(strings, var)
+    else
+        unsupported(path, "`version` is neither a literal `v\"...\"` nor `VersionNumber` of a " *
+                          "string literal (got `$rhs`); computed versions are out of scope")
     end
-    unsupported(path, "`version` is not a literal `v\"...\"` (got `$rhs`); " *
-                      "computed versions are out of scope")
-end
-
-function parse_source(callex::Expr, path)
-    kind = callex.args[1]::Symbol
-    args = [a for a in callex.args[2:end]
-            if !(Meta.isexpr(a, :parameters) || Meta.isexpr(a, :kw))]
-    length(args) >= 2 ||
-        unsupported(path, "`$kind` call with fewer than two positional arguments")
-    url_expr, hash = args[1], args[2]
-    hash isa String ||
-        unsupported(path, "`$kind` hash argument is not a string literal (got `$hash`)")
-    url_expr isa String || Meta.isexpr(url_expr, :string) ||
-        unsupported(path, "`$kind` URL is not a string (got `$url_expr`)")
-    return SourceRef(kind, url_expr, "", hash)
-end
-
-"""
-    render_url(url_expr; version, name="") -> String
-
-Evaluate a source-URL expression with `version` (and `name`) bound.
-Handles plain strings as well as any interpolation of `version`, e.g.
-`"https://.../v\$(version)/foo-\$(version.major).\$(version.minor).tar.gz"`.
-"""
-function render_url(url_expr; version::VersionNumber, name::AbstractString="")
-    url_expr isa AbstractString && return String(url_expr)
-    sandbox = Module(:UrdarbrunnrRender)
-    Core.eval(sandbox, :(version = $version))
-    Core.eval(sandbox, :(name = $(String(name))))
-    url = try
-        Core.eval(sandbox, url_expr)
-    catch err
-        error("could not render source URL `$url_expr` with version=$version: " *
-              sprint(showerror, err) *
-              " — the URL likely references variables other than `version`/`name`, " *
-              "which is out of scope for Urdarbrunnr")
+    # Fuller upstream spellings of the same version that sit next to it
+    for (var, str) in sort!(collect(string_literals); by=first)
+        (var in strings || var === :version) && continue
+        occursin(r"version"i, string(var)) && leading_version(str) == current && push!(strings, var)
     end
-    url isa AbstractString || error("source URL expression evaluated to a non-string: `$url`")
-    return String(url)
+    return VersionSpec(current, literal, strings)
 end
 
 """
-    update_recipe(recipe::Recipe, new_version::VersionNumber;
-                  archive_hash=archive_sha256, git_commit=resolve_git_tag) -> String
+    bump_version(text, requested; path="build_tarballs.jl") -> String
 
-Return the recipe text updated to `new_version`: the `version = v"..."`
-literal is bumped, and every source hash is replaced with the hash of the
-re-rendered source (`archive_hash(url)` for archive/file sources,
-`git_commit(url, current_commit, current_version, new_version)` for git
-sources). The hash resolvers are keyword arguments so tests can inject
-fakes.
+Return the recipe `text` with its version rewritten to `requested` (see
+[`version_spec`](@ref) for what gets rewritten). Declines when `requested`
+is not newer than the current version, or when it has more to it than a
+`VersionNumber` holds and the recipe has no version string to carry it.
 """
-function update_recipe(recipe::Recipe, new_version::VersionNumber;
-                       archive_hash=archive_sha256, git_commit=resolve_git_tag)
-    new_version > recipe.version ||
-        error("$(recipe.name): new version $new_version is not newer than current $(recipe.version)")
+function bump_version(text::AbstractString, requested::RequestedVersion;
+                      path::AbstractString="build_tarballs.jl")
+    spec = version_spec(text; path)
+    requested.version == spec.current &&
+        decline("the recipe is already at $(spec.current)")
+    requested.version > spec.current ||
+        decline("the requested version $requested is not newer than the recipe's current $(spec.current)")
+    requested.exact || !isempty(spec.strings) ||
+        decline("the requested version $requested is not a plain major.minor.patch number, and the " *
+                "recipe has no upstream version string to hold it; only its `version = v\"$(spec.current)\"`")
 
-    version_re = r"^(\s*version\s*=\s*)v\"[^\"]+\""m
-    occursin(version_re, recipe.text) ||
-        error("$(recipe.name): could not locate the `version = v\"...\"` line for rewriting")
-    text = replace(recipe.text, version_re => SubstitutionString("\\1v\"$new_version\""); count=1)
-
-    changed = 0
-    for src in recipe.sources
-        if src.kind === :GitSource
-            new_hash = git_commit(src.url, src.hash, recipe.version, new_version)
-        else
-            new_url = render_url(src.url_expr; version=new_version, name=recipe.name)
-            if new_url == src.url
-                # URL does not depend on the version; the content it points at
-                # cannot have changed, so leave its hash alone.
-                continue
-            end
-            new_hash = archive_hash(new_url)
-        end
-        new_hash == src.hash && continue
-        old, new = "\"$(src.hash)\"", "\"$new_hash\""
-        count_occurrences(text, old) == 1 ||
-            error("$(recipe.name): expected exactly one occurrence of hash $(src.hash)")
-        text = replace(text, old => new)
-        changed += 1
+    if spec.literal
+        new = requested.exact ? requested.raw : string(requested.version)
+        text = replace_once(text, r"^(version[ \t]*=[ \t]*)v\"[^\"]+\""m,
+                            SubstitutionString("\\1v\"$new\""), "`version = v\"...\"`", path)
     end
-    changed > 0 || error("$(recipe.name): bumping to v$new_version changed no source. " *
-        "The version is likely baked into a source URL as a literal (e.g. \"…-$(recipe.version).tar.gz\") " *
-        "rather than interpolated as \"…-\$(version).tar.gz\"; Urdarbrunnr only updates recipes " *
-        "that interpolate the version into their sources.")
+    for var in spec.strings
+        text = replace_once(text, Regex("^($var[ \\t]*=[ \\t]*)\"[^\"]*\"", "m"),
+                            SubstitutionString("\\1\"$(requested.raw)\""), "`$var = \"...\"`", path)
+    end
     return text
 end
 
-count_occurrences(haystack, needle) = length(findall(needle, haystack))
+function replace_once(text, pattern, replacement, what, path)
+    occursin(pattern, text) || unsupported(path, "could not locate the $what line for rewriting")
+    return replace(text, pattern => replacement; count=1)
+end
 
-unsupported(path, msg) = error("$path: $msg (Urdarbrunnr only handles simple recipes)")
+"""
+    update_recipe!(recipe_path, requested; metadata=recipe_metadata,
+                   archive_hash=archive_sha256, git_commit=resolve_git_tag)
+        -> (; name, old_version, new_version)
+
+Update the recipe file in place to the `requested` version:
+
+1. evaluate the recipe as it stands (`metadata(recipe_path)`),
+2. bump its version ([`bump_version`](@ref)) and evaluate it again to learn
+   where the sources of the new version come from,
+3. replace the hash of every source that moved: `archive_hash(urls)` for
+   archive/file sources and `git_commit(url, current_commit,
+   current_version, requested)` for git sources, and
+4. evaluate the result a final time, checking it reports the new version
+   and hashes.
+
+Sources that do not depend on the version are left alone. The file is
+restored if anything fails or the update is [`Declined`](@ref). The
+evaluator and hash resolvers are keyword arguments so tests can inject fakes.
+"""
+function update_recipe!(recipe_path::AbstractString, requested::RequestedVersion;
+                        metadata=recipe_metadata, archive_hash=archive_sha256,
+                        git_commit=resolve_git_tag)
+    original = read(recipe_path, String)
+    try
+        old = metadata(recipe_path)
+        write(recipe_path, bump_version(original, requested; path=recipe_path))
+        bumped = metadata(recipe_path)
+        bumped.version == requested.version ||
+            unsupported(recipe_path, "rewriting the version to $requested leaves the recipe at " *
+                                     "$(bumped.version); its version is set by something else")
+        [s.kind for s in bumped.sources] == [s.kind for s in old.sources] ||
+            unsupported(recipe_path, "the recipe's sources depend on its version")
+
+        text = read(recipe_path, String)
+        hashes = Dict{String,String}()  # old => new
+        resolved = Dict{Tuple{String,Vector{String},String},String}()
+        for (before, after) in zip(old.sources, bumped.sources)
+            after.hash == before.hash ||
+                unsupported(recipe_path, "the hash of $(first(after.urls)) is computed from the version")
+            if after.kind != "git" && after.urls == before.urls
+                # The URL does not depend on the version; the content it points
+                # at cannot have changed, so leave its hash alone.
+                new_hash = before.hash
+            else
+                occursin("\"$(before.hash)\"", text) ||
+                    unsupported(recipe_path, "the hash $(before.hash) is not a literal in the recipe " *
+                                             "(it may come from an included file)")
+                # A recipe may list the same download more than once (unpacking it per platform, say)
+                new_hash = get!(resolved, (after.kind, after.urls, before.hash)) do
+                    after.kind == "git" ?
+                        git_commit(first(after.urls), before.hash, old.version, requested) :
+                        archive_hash(after.urls)
+                end
+            end
+            get!(hashes, before.hash, new_hash) == new_hash ||
+                unsupported(recipe_path, "sources sharing the hash $(before.hash) no longer share one")
+        end
+        filter!(((before, after),) -> before != after, hashes)
+        isempty(hashes) && decline("$(old.name): bumping to v$requested changed no source. " *
+            "The version is likely baked into a source URL as a literal (e.g. \"…-$(old.version).tar.gz\") " *
+            "rather than interpolated as \"…-\$(version).tar.gz\"; Urdarbrunnr only updates recipes " *
+            "that compute their sources from the version.")
+
+        for (before, after) in hashes
+            text = replace(text, "\"$before\"" => "\"$after\"")
+        end
+        write(recipe_path, text)
+
+        final = metadata(recipe_path)
+        final.version == requested.version ||
+            error("the updated $recipe_path reports version $(final.version), not $requested")
+        expected = [get(hashes, s.hash, s.hash) for s in old.sources]
+        [s.hash for s in final.sources] == expected ||
+            error("the updated $recipe_path does not report the new source hashes")
+        return (; name=old.name, old_version=old.version, new_version=requested.version)
+    catch
+        write(recipe_path, original)
+        rethrow()
+    end
+end
+
+unsupported(path, msg) = decline("$path: $msg (Urdarbrunnr only handles simple recipes)")
